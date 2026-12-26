@@ -1,0 +1,181 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync,rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import request from 'supertest';
+import { Store } from '../src/db.js';
+import { createApp } from '../src/app.js';
+
+function fixture(t:{after:(fn:()=>void)=>void}) {
+ const store=new Store(':memory:');const api=request(createApp(store,{rateLimit:false}));t.after(()=>store.close());return {store,api};
+}
+type API=ReturnType<typeof request>;
+async function login(api:API,email='demo@example.com'){
+ const r=await api.post('/api/v1/auth/login').send({email,password:'DemoPass123!'}).expect(200);
+ assert.equal(r.body.success,true);return r.body.data as {user:{id:number};accessToken:string;refreshToken:string};
+}
+function bearer(token:string){return `Bearer ${token}`;}
+const path='/api/v1';
+const demoAddress={label:'Office',recipient:'Test User',phone:'5551234567',line1:'10 Test Road',line2:'',city:'Ahmedabad',state:'Gujarat',postalCode:'380001',country:'India'};
+
+test('health, Swagger and OpenAPI render; catalog seeded, pagination and filters work',async t=>{
+ const {api}=fixture(t);
+ const h=await api.get('/health').expect(200);assert.equal(h.body.data.database,'sqlite');
+ await api.get('/docs/').expect(200).expect('Content-Type',/html/);
+ await api.get('/docs/swagger-ui-init.js').expect(200);
+ const spec=await api.get('/openapi.json').expect(200);assert.equal(spec.body.openapi,'3.0.3');assert.ok(spec.body.paths['/orders'].post);
+ const c=await api.get(path+'/categories').expect(200);assert.equal(c.body.data.length,10);
+ const r=await api.get(path+'/products?limit=5&page=2&sort=price_asc').expect(200);
+ assert.equal(r.body.data.length,5);assert.equal(r.body.pagination.total,200);assert.equal(r.body.pagination.page,2);
+ assert.ok(r.body.data.every((p:{priceMinor:number},i:number,a:{priceMinor:number}[])=>i===0||p.priceMinor>=a[i-1].priceMinor));
+ const f=await api.get(path+'/products?q=headphones&category=electronics&inStock=true&minPrice=1000&maxPrice=2000').expect(200);
+ assert.ok(f.body.data.length>0&&f.body.data.every((p:{title:string;stock:number;price:number;category:{slug:string}})=>p.title.toLowerCase().includes('headphones')&&p.stock>0&&p.price>=1000&&p.price<=2000&&p.category.slug==='electronics'));
+ await api.get(path+'/products/1').expect(200);await api.get(path+'/products/1/image').expect(200).expect('Content-Type',/svg/);
+ await api.get(path+'/products/999999').expect(404);await api.get(path+'/products?limit=101').expect(400);
+ await api.get(path+'/products?minPrice=100&maxPrice=10').expect(400);
+ await api.options(path+'/cart').set('Origin','http://localhost:5173').set('Access-Control-Request-Method','POST').set('Access-Control-Request-Headers','Authorization,Content-Type,Idempotency-Key').expect(204).expect('Access-Control-Allow-Origin','*');
+});
+
+test('registration, duplicate registration, JWT refresh rotation, credentials and logout',async t=>{
+ const {api,store}=fixture(t);
+ await api.get(path+'/users/me').expect(401);
+ await api.post(path+'/auth/login').send({email:'demo@example.com',password:'wrong'}).expect(401);
+ const b={name:'New Customer',email:'new@example.com',password:'StrongPass123!'};
+ const r=await api.post(path+'/auth/register').send(b).expect(201);
+ assert.equal(r.body.data.user.email,b.email);
+ assert.equal(r.body.data.user.password_hash,undefined);
+ assert.notEqual(store.get<{password_hash:string}>('SELECT password_hash FROM users WHERE email=?',b.email)!.password_hash,b.password);
+ await api.post(path+'/auth/register').send(b).expect(409);
+ const l=await api.post(path+'/auth/login').send({email:b.email,password:b.password}).expect(200);
+ const {accessToken,refreshToken}=l.body.data;
+ await api.get(path+'/users/me').set('Authorization',bearer(refreshToken)).expect(401);
+ await api.get(path+'/users/me').set('Authorization',bearer(accessToken)).expect(200);
+ const rr=await api.post(path+'/auth/refresh').send({refreshToken}).expect(200);
+ assert.notEqual(rr.body.data.refreshToken,refreshToken);
+ await api.post(path+'/auth/refresh').send({refreshToken}).expect(401);
+ await api.post(path+'/auth/logout').set('Authorization',bearer(rr.body.data.accessToken)).expect(200);
+ await api.get(path+'/users/me').set('Authorization',bearer(rr.body.data.accessToken)).expect(401);
+ await api.post(path+'/auth/refresh').send({refreshToken:rr.body.data.refreshToken}).expect(401);
+});
+test('customer profile and address CRUD are persistent and isolated',async t=>{
+ const {api}=fixture(t);const a=await login(api),b=await login(api,'second@example.com');
+ await api.patch(path+'/users/me').set('Authorization',bearer(a.accessToken)).send({name:'Updated User'}).expect(200);
+ const profile=await api.get(path+'/users/me').set('Authorization',bearer(a.accessToken)).expect(200);assert.equal(profile.body.data.name,'Updated User');
+ const created=await api.post(path+'/addresses').set('Authorization',bearer(a.accessToken)).send(demoAddress).expect(201);const aid=created.body.data.id;
+ await api.get(path+'/addresses/'+aid).set('Authorization',bearer(b.accessToken)).expect(404);
+ await api.put(path+'/addresses/'+aid).set('Authorization',bearer(b.accessToken)).send(demoAddress).expect(404);
+ await api.put(path+'/addresses/'+aid).set('Authorization',bearer(a.accessToken)).send({...demoAddress,city:'Pune'}).expect(200);
+ const get=await api.get(path+'/addresses/'+aid).set('Authorization',bearer(a.accessToken)).expect(200);assert.equal(get.body.data.city,'Pune');
+ await api.delete(path+'/addresses/'+aid).set('Authorization',bearer(a.accessToken)).expect(200);
+ await api.get(path+'/addresses/'+aid).set('Authorization',bearer(a.accessToken)).expect(404);
+});
+test('cart and wishlist stay consistent; invalid quantity, stock and coupon errors',async t=>{
+ const {api}=fixture(t);const a=await login(api),b=await login(api,'second@example.com'),A=bearer(a.accessToken),B=bearer(b.accessToken);
+ const cart=()=>api.get(path+'/cart').set('Authorization',A).expect(200);
+ await api.post(path+'/cart/items').set('Authorization',A).send({productId:1,quantity:0}).expect(400);
+ await api.post(path+'/cart/items').set('Authorization',A).send({productId:19,quantity:1}).expect(409);
+ let r=await api.post(path+'/cart/items').set('Authorization',A).send({productId:1,quantity:1}).expect(201);
+ assert.equal(r.body.data.itemCount,1);
+ r=await api.post(path+'/cart/items').set('Authorization',A).send({productId:1,quantity:1}).expect(201);
+ assert.equal(r.body.data.items.length,1);assert.equal(r.body.data.items[0].quantity,2);
+ assert.equal((await api.get(path+'/cart').set('Authorization',B).expect(200)).body.data.itemCount,0);
+ await api.patch(path+'/cart/items/1').set('Authorization',A).send({quantity:3}).expect(200);
+ assert.equal((await cart()).body.data.itemCount,3);
+ await api.put(path+'/wishlist/1').set('Authorization',A).expect(200);
+ await api.put(path+'/wishlist/1').set('Authorization',A).expect(200);
+ assert.equal((await api.get(path+'/wishlist').set('Authorization',A).expect(200)).body.data.length,1);
+ assert.equal((await api.get(path+'/wishlist').set('Authorization',B).expect(200)).body.data.length,0);
+ await api.delete(path+'/wishlist/1').set('Authorization',A).expect(200);
+ assert.equal((await api.get(path+'/wishlist').set('Authorization',A).expect(200)).body.data.length,0);
+ const expired=await api.post(path+'/cart/coupon').set('Authorization',A).send({code:'EXPIRED10'}).expect(409);assert.equal(expired.body.code,'COUPON_EXPIRED');
+ await api.post(path+'/cart/coupon').set('Authorization',A).send({code:'BAD'}).expect(409);
+ r=await api.post(path+'/cart/coupon').set('Authorization',A).send({code:'welcome10'}).expect(200);
+ assert.equal(r.body.data.totals.discountMinor,Math.floor(r.body.data.totals.subtotalMinor/10));
+ await api.delete(path+'/cart/coupon').set('Authorization',A).expect(200);
+ assert.equal((await cart()).body.data.coupon,null);
+ await api.delete(path+'/cart/items/1').set('Authorization',A).expect(200);assert.equal((await cart()).body.data.itemCount,0);
+});
+test('checkout rejects stale prices and invalid addresses, creates order atomically, safely replays and restores stock on cancel',async t=>{
+ const {api,store}=fixture(t);const a=await login(api),b=await login(api,'second@example.com'),A=bearer(a.accessToken),B=bearer(b.accessToken);
+ const addressId=(await api.get(path+'/addresses').set('Authorization',A).expect(200)).body.data[0].id;
+ const otherAddress=(await api.get(path+'/addresses').set('Authorization',B).expect(200)).body.data[0].id;
+ const quote=()=>api.post(path+'/checkout/quote').set('Authorization',A).send({addressId});
+ await quote().expect(409);
+ const stock=store.get<{stock:number}>('SELECT stock FROM products WHERE id=1')!.stock;
+ await api.post(path+'/cart/items').set('Authorization',A).send({productId:1,quantity:2}).expect(201);
+ await api.post(path+'/checkout/quote').set('Authorization',A).send({addressId:otherAddress}).expect(404);
+ const q=(await quote().expect(200)).body.data;
+ const place=(token:string,key:string,method='mock_card')=>api.post(path+'/orders').set('Authorization',A).set('Idempotency-Key',key).send({addressId,quoteToken:token,paymentMethod:method});
+ store.run('UPDATE products SET price_minor=price_minor+500 WHERE id=1');
+ const stale=await place(q.quoteToken,'stale-key-1').expect(409);assert.equal(stale.body.code,'CHECKOUT_CHANGED');
+ assert.equal(store.get<{stock:number}>('SELECT stock FROM products WHERE id=1')!.stock,stock);
+ const good=(await quote().expect(200)).body.data;
+ const order=(await place(good.quoteToken,'order-key-1').expect(201)).body.data;
+ assert.equal(order.status,'confirmed');assert.equal(order.totals.totalMinor,good.totals.totalMinor);
+ assert.equal(store.get<{stock:number}>('SELECT stock FROM products WHERE id=1')!.stock,stock-2);
+ assert.equal((await api.get(path+'/cart').set('Authorization',A).expect(200)).body.data.itemCount,0);
+ const replay=await place(good.quoteToken,'order-key-1').expect(200);assert.equal(replay.body.data.id,order.id);
+ await place(good.quoteToken,'order-key-1','cash_on_delivery').expect(409);
+ assert.equal(store.get<{stock:number}>('SELECT stock FROM products WHERE id=1')!.stock,stock-2);
+ const history=await api.get(path+'/orders').set('Authorization',A).expect(200);assert.equal(history.body.pagination.total,1);
+ await api.get(path+'/orders/'+order.id).set('Authorization',B).expect(404);
+ await api.post(path+'/orders/'+order.id+'/cancel').set('Authorization',B).expect(404);
+ const cancel=await api.post(path+'/orders/'+order.id+'/cancel').set('Authorization',A).expect(200);assert.equal(cancel.body.data.status,'cancelled');
+ await api.post(path+'/orders/'+order.id+'/cancel').set('Authorization',A).expect(409);
+ assert.equal(store.get<{stock:number}>('SELECT stock FROM products WHERE id=1')!.stock,stock);
+});
+test('stock changes during checkout and simultaneous duplicate requests cannot oversell',async t=>{
+ const {api,store}=fixture(t);const a=await login(api),b=await login(api,'second@example.com'),A=bearer(a.accessToken),B=bearer(b.accessToken);
+ store.run('UPDATE products SET stock=1 WHERE id=1');
+ const quote=async(auth:string)=>{await api.post(path+'/cart/items').set('Authorization',auth).send({productId:1,quantity:1}).expect(201);const addressId=(await api.get(path+'/addresses').set('Authorization',auth).expect(200)).body.data[0].id;const r=await api.post(path+'/checkout/quote').set('Authorization',auth).send({addressId}).expect(200);return {addressId,quoteToken:r.body.data.quoteToken,paymentMethod:'mock_card'};};
+ const qa=await quote(A),qb=await quote(B);
+ const results=await Promise.all([api.post(path+'/orders').set('Authorization',A).set('Idempotency-Key','race-key-A').send(qa),api.post(path+'/orders').set('Authorization',B).set('Idempotency-Key','race-key-B').send(qb)]);
+ assert.deepEqual(results.map(r=>r.status).sort(),[201,409]);
+ assert.equal(store.get<{stock:number}>('SELECT stock FROM products WHERE id=1')!.stock,0);
+ assert.equal(store.get<{n:number}>('SELECT count(*) n FROM orders')!.n,1);
+ const loser=results[0].status===409?A:B;
+ const cart=await api.get(path+'/cart').set('Authorization',loser).expect(200);assert.equal(cart.body.data.itemCount,1);assert.equal(cart.body.data.issues.length,1);
+});
+test('file-backed SQLite survives app restart: registration, cart, wishlist, address, order and tokens persist',async t=>{
+ const dir=mkdtempSync(join(tmpdir(),'assessment-api-'));const db=join(dir,'store.sqlite');let s=new Store(db);t.after(()=>{try{s.close();}catch{}rmSync(dir,{recursive:true,force:true});});
+ let api=request(createApp(s,{rateLimit:false}));
+ const r=await api.post(path+'/auth/register').send({name:'Persistent Customer',email:'persist@example.com',password:'PersistPass123!'}).expect(201);const A=bearer(r.body.data.accessToken);
+ const aid=(await api.post(path+'/addresses').set('Authorization',A).send(demoAddress).expect(201)).body.data.id;
+ await api.put(path+'/wishlist/1').set('Authorization',A).expect(200);
+ await api.post(path+'/cart/items').set('Authorization',A).send({productId:1,quantity:1}).expect(201);
+ const quote=(await api.post(path+'/checkout/quote').set('Authorization',A).send({addressId:aid}).expect(200)).body.data;
+ await api.post(path+'/orders').set('Authorization',A).set('Idempotency-Key','persist-order').send({addressId:aid,quoteToken:quote.quoteToken,paymentMethod:'mock_card'}).expect(201);
+ await api.post(path+'/cart/items').set('Authorization',A).send({productId:2,quantity:1}).expect(201);
+ s.close();s=new Store(db);api=request(createApp(s,{rateLimit:false}));
+ await api.get(path+'/users/me').set('Authorization',A).expect(200);
+ await api.post(path+'/auth/login').send({email:'persist@example.com',password:'PersistPass123!'}).expect(200);
+ assert.equal((await api.get(path+'/cart').set('Authorization',A).expect(200)).body.data.itemCount,1);
+ assert.equal((await api.get(path+'/wishlist').set('Authorization',A).expect(200)).body.data.length,1);
+ assert.equal((await api.get(path+'/orders').set('Authorization',A).expect(200)).body.pagination.total,1);
+ await api.get(path+'/addresses/'+aid).set('Authorization',A).expect(200);
+ assert.equal((await api.get(path+'/products?limit=1').expect(200)).body.pagination.total,200);
+});
+test('expired access token returns 401 and refresh restores access',async t=>{
+ const previous=process.env.ACCESS_TOKEN_TTL_SECONDS;process.env.ACCESS_TOKEN_TTL_SECONDS='1';
+ const {api}=fixture(t);
+ if(previous===undefined)delete process.env.ACCESS_TOKEN_TTL_SECONDS;else process.env.ACCESS_TOKEN_TTL_SECONDS=previous;
+ const a=await login(api);await new Promise(resolve=>setTimeout(resolve,1300));
+ await api.get(path+'/users/me').set('Authorization',bearer(a.accessToken)).expect(401);
+ const r=await api.post(path+'/auth/refresh').send({refreshToken:a.refreshToken}).expect(200);
+ await api.get(path+'/users/me').set('Authorization',bearer(r.body.data.accessToken)).expect(200);
+});
+test('simultaneous identical order submissions create one order and consume stock once',async t=>{
+ const {api,store}=fixture(t);const a=await login(api),A=bearer(a.accessToken);
+ const initial=store.get<{stock:number}>('SELECT stock FROM products WHERE id=1')!.stock;
+ const addressId=(await api.get(path+'/addresses').set('Authorization',A).expect(200)).body.data[0].id;
+ await api.post(path+'/cart/items').set('Authorization',A).send({productId:1,quantity:1}).expect(201);
+ const below=await api.post(path+'/cart/coupon').set('Authorization',A).send({code:'SAVE20'}).expect(409);assert.equal(below.body.code,'COUPON_MINIMUM_NOT_MET');
+ const q=(await api.post(path+'/checkout/quote').set('Authorization',A).send({addressId}).expect(200)).body.data;
+ const body={addressId,quoteToken:q.quoteToken,paymentMethod:'mock_card'};
+ const place=()=>api.post(path+'/orders').set('Authorization',A).set('Idempotency-Key','duplicate-request-key').send(body);
+ const res=await Promise.all([place(),place()]);
+ assert.deepEqual(res.map(r=>r.status).sort(),[200,201]);assert.equal(res[0].body.data.id,res[1].body.data.id);
+ assert.equal(store.get<{stock:number}>('SELECT stock FROM products WHERE id=1')!.stock,initial-1);
+ assert.equal(store.get<{n:number}>('SELECT count(*) n FROM orders')!.n,1);
+});
