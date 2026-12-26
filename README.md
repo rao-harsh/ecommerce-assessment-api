@@ -2,24 +2,67 @@
 
 A self-contained local REST API for frontend developer assessments. It uses **Node.js, Express, TypeScript, and SQLite**, with actual persistent data and JWT-based authentication. It is intentionally a customer-facing store, not a full production e-commerce platform.
 
-## Run locally
+## Quick start
 
-**Prerequisites:** Node.js **24 LTS recommended** (minimum 22.13), npm, and internet access for the initial dependency install. No MongoDB, external database service, Docker, or API keys required. SQLite is built into Node.js.
+### Prerequisites
 
-1. Open a terminal in this repository.
-2. Install locked dependencies:
+- Install [Node.js 24 LTS](https://nodejs.org/) (recommended). The minimum supported version is **22.13.0**. npm comes with Node.js.
+- Install Git if you want to clone the repository; alternatively, use GitHub's **Code → Download ZIP** option.
+- Internet access is needed for the initial npm dependency installation.
 
-   ```bash
-   npm ci
-   ```
+SQLite is included with Node.js. **No separate database, Docker, API keys, or environment configuration are required.**
 
-3. Start the server:
+### 1. Get the repository
 
-   ```bash
-   npm start
-   ```
+```bash
+git clone https://github.com/rao-harsh/ecommerce-assessment-api.git
+cd ecommerce-assessment-api
+```
 
-The first startup creates and seeds `data/shop.sqlite`. Subsequent startups retain your data. The server binds to `127.0.0.1` by default.
+If you downloaded the ZIP instead, extract it and open a terminal in the folder containing `package.json`.
+
+### 2. Confirm Node.js and install dependencies
+
+```bash
+node --version
+npm --version
+npm ci --include=dev --ignore-scripts
+```
+
+Use the committed lockfile. Development dependencies are required because the start command compiles TypeScript. The project does not require dependency install scripts.
+
+### 3. Start the backend
+
+```bash
+npm start
+```
+
+This compiles the TypeScript application, creates and seeds `data/shop.sqlite` on the first run, and starts the API. Wait for output similar to:
+
+```text
+API: http://localhost:4000/api/v1
+Swagger: http://localhost:4000/docs
+Health: http://localhost:4000/health
+Database: <project directory>/data/shop.sqlite
+```
+
+Keep this terminal running while working on your frontend. Press Ctrl+C to stop the API.
+
+### 4. Verify the API is running
+
+Open [http://localhost:4000/health](http://localhost:4000/health) in your browser. A successful response looks like:
+
+```json
+{
+  "success": true,
+  "data": {
+    "status": "ok",
+    "database": "sqlite"
+  }
+}
+```
+
+Then open Swagger or the products endpoint.
 
 | Resource | URL |
 |---|---|
@@ -29,7 +72,26 @@ The first startup creates and seeds `data/shop.sqlite`. Subsequent startups reta
 | Health check | http://localhost:4000/health |
 | Sample products | http://localhost:4000/api/v1/products |
 
-Port 4000 is the default. You may copy `.env.example` to `.env` and change `PORT`, `HOST`, `DB_PATH`, or token TTLs. Update the Postman collection's `origin` variable if you change the port. Restart the server after configuration changes. No environment file is required for defaults. A SQLite warning on some Node versions is expected.
+The server binds to `127.0.0.1` by default. If your machine does not resolve `localhost` as expected, use `http://127.0.0.1:4000` instead. The backend runs on your own laptop, not on GitHub.
+
+### Optional configuration
+
+Defaults work without a `.env` file. If you need to change the port or database path, copy `.env.example` to a file named `.env` in the repository root and edit its values. For example, set `PORT=4001` if port 4000 is busy. Restart the server, and update the frontend API base URL and Postman collection's `origin` variable to match. On every subsequent startup, your SQLite data is retained unless you explicitly reset it.
+
+### Troubleshooting
+
+| Problem | Resolution |
+|---|---|
+| `node:sqlite` cannot be found, or Node version is unsupported | Install Node.js 24 LTS (minimum 22.13), reopen the terminal, and check `node --version`. |
+| `npm` or `git` is not recognized | Install the corresponding tool, reopen the terminal and verify its version. Git is optional if you use the ZIP. |
+| PowerShell blocks `npm.ps1` | Use Command Prompt or replace `npm` with `npm.cmd` in the commands. |
+| TypeScript/compiler or module not found | Run `npm ci --include=dev --ignore-scripts` from the folder containing `package.json`, then retry `npm start`. |
+| `EADDRINUSE` / port 4000 already in use | Stop the previous API instance, or set a different `PORT` in `.env` and use that port in the URLs. |
+| Browser cannot reach the API | Keep the backend terminal running and check the health URL; try `127.0.0.1` instead of `localhost`. |
+| SQLite experimental warning on some Node versions | This is expected on Node 22.13; the server can still run. Node.js 24 is recommended. |
+| Database is locked (`SQLITE_BUSY`) | Stop other running instances and avoid resetting a database while its API server is running. |
+| API returns 401 | Log in with a valid account and use the access token for protected requests. |
+| Need fresh demo data | Stop the server and follow the reset instructions below. Reset deletes local assessment data. |
 
 ## Test credentials
 
